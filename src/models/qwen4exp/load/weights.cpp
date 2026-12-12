@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
+#include "basalt/models/qwen4exp/lora.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -126,6 +127,11 @@ int weights(Context& context) {
     // every tensor's shape and engine form against what the kernels read (skipped rows keep their metadata)
     if (!basalt::core::check_all(wt, g, err)) {
         return fatal_start_error(o.model + ": " + err);
+    }
+    // runtime LoRA: the adapter's matrices go beside the weights, the pack itself is never touched
+    if (!o.lora.empty() || !o.lora_head.empty()) {
+        if (multi_gpu) return fatal_start_error("--lora / --lora-head: one GPU only");
+        if (!basalt::models::qwen4exp::lora::load(o.lora, o.lora_head, g, wt, err)) return fatal_start_error(err);
     }
     basalt::log::info("basalt generate", "%llu MiB of weights from %s laid out in %.1f s (%zu tensors "
                          "skipped: served from the source tensors)",

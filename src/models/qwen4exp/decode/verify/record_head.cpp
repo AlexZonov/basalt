@@ -8,6 +8,7 @@
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/models/qwen4exp/lora.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
@@ -21,8 +22,14 @@
 namespace basalt::core {
 using namespace verify_detail;
 
+namespace q4lora = basalt::models::qwen4exp::lora;
+namespace q4kern = basalt::models::qwen4exp::kernels;
+
 bool Verifier::WindowRecorder::head() {
     using namespace basalt::kernels;
+    // A head LoRA adds a full-vocabulary delta, so the head's row-list optimizations (exact top entries, the rest
+    // bounded) would miss rows the adapter promotes: with an adapter the plain whole-vocabulary forms run.
+    const bool head_lora = q4lora::head_on();
     // ---- the head, T columns, and the argmax of each
     stamp(g.n_layers, 0);
     {
@@ -102,7 +109,7 @@ bool Verifier::WindowRecorder::head() {
                     w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);   // the int8 rows round once, from the floats
                     // the list's rows exact, the rest bounded by their top 6 bits; the list length is the device's
                     // head_keep_d_ (the request's, 0: every row exact), so one recorded window serves every request
-                    if (v_.head_keep_d_ != nullptr && T <= i8p_vhead_columns())
+                    if (v_.head_keep_d_ != nullptr && !head_lora && T <= i8p_vhead_columns())
                         i8p_vhead(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_,
                                   v_.head_keep_d_, v_.vhead_scratch_, cs);
                     else
@@ -139,14 +146,14 @@ bool Verifier::WindowRecorder::head() {
                     if (!ok) { err = "verify: the split head's hand-off failed"; return false; }
                 } else if (v_.head_->type() == 13 && q5k_head_supported((int) N, T))   // the same bits, one wave
                     q5k_head_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
-                else if (v_.head_->type() == 14 && v_.vhead_scratch_ != nullptr && q6k_vhead_supported((int) N, (int) v_.n_vocab_, T))
+                else if (v_.head_->type() == 14 && v_.vhead_scratch_ != nullptr && !head_lora && q6k_vhead_supported((int) N, (int) v_.n_vocab_, T))
                     q6k_vhead(v_.head_->vproxy(), v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T,
                               v_.vhead_scratch_, cs, v_.batch_rec_ ? nullptr : v_.head_from_d_);
                 else if (v_.head_->type() == 14 && q6k_head_supported((int) N, T))
                     q6k_head_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
                 // the exact list's rows, the rest bounded; a batch window's list length is 0, so with the two-stage
                 // split too every row is scored here on CUDA0
-                else if (v_.head_->planes() && v_.head_keep_d_ != nullptr && T <= kVerifySegMaxT)   // (a wider window: every row exact, the plain head)
+                else if (v_.head_->planes() && v_.head_keep_d_ != nullptr && !head_lora && T <= kVerifySegMaxT)   // (a wider window: every row exact, the plain head)
                     q80p_vhead(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T,
                                v_.head_keep_d_, v_.vhead_scratch_, cs);
                 else if (v_.head_->planes())
@@ -157,6 +164,13 @@ bool Verifier::WindowRecorder::head() {
                 err = std::string("verify head: ") + e.what();
                 return false;
             }
+        }
+        // A head LoRA (a language adapter) adds its delta to every row's logits before the record's greedy sample.
+        if (head_lora && !v_.hs_two_ && v_.hs_rows_ <= 0) {
+            const q4lora::Mat lo = q4lora::head();
+            if (lo.ok())
+                q4kern::lora_add(v_.head_mixed_, q4kern::LoraIn::F32, lo.a, lo.b, v_.head_logits_,
+                                 q4kern::LoraOut::F32, T, N, v_.n_vocab_, lo.r, lo.scale, q4lora::scratch(), cs);
         }
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a

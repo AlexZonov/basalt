@@ -18,6 +18,9 @@
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
+#include "basalt/models/qwen4exp/lora.hpp"
+
+namespace q4lora = basalt::models::qwen4exp::lora;
 #include "basalt/models/qwen4exp/kernels/qsa_mid.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 
@@ -28,6 +31,14 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     using namespace basalt::kernels;
     const int n = T;
     float* xm = v_.mixed_;
+    // Runtime LoRA: after each projection, before anything reads it (`kernels/lora.cu`). A no-op without --lora.
+    const auto lora_add = [&](const char* proj, const float* x, void* y, int64_t k, int64_t out) {
+        const q4lora::Mat m = q4lora::attention(l, proj);
+        if (m.ok())
+            basalt::models::qwen4exp::kernels::lora_add(
+                x, basalt::models::qwen4exp::kernels::LoraIn::F32, m.a, m.b, y,
+                basalt::models::qwen4exp::kernels::LoraOut::F32, n, k, out, m.r, m.scale, q4lora::scratch(), cs);
+    };
     // ======================= QSA =======================
     const int64_t qi = qsa_idx[(size_t) l];
     const QsaState& st = ss.qsa_states[qi];
@@ -89,7 +100,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     };
     // K, V and the indexer key/query each on a branch of their own, beside the query (one row: the
     // multi-row GEMV is the one-row one)
-    const bool qsaf_wide = ((fused_pre && (qb || n == 1)) || fused_q4) && v_.qs_[0] != nullptr;
+    const bool qsaf_wide = ((fused_pre && (qb || n == 1)) || fused_q4) && v_.qs_[0] != nullptr && !q4lora::on();
     // the query projection's query rows first; its gate rows, which only the merge reads, beside the selection and the
     // attention chunks
     const bool qhalf = qsaf_wide && !v_.batch_rec_ && N == 2560 &&
@@ -203,7 +214,9 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
         stamp(l, 7);
         dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
+        lora_add("attn_k", xm, v_.kcur_, N, NKV * HD);
         dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
+        lora_add("attn_v", xm, v_.vcur_, N, NKV * HD);
     }
     if (fused_pre || fused_q4) {
         kv_post(kv_post_args(), cs);
@@ -253,6 +266,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         PdlScope pq(pdl2 && fused_pre && qb);   // PDL2: after the K/V post kernel
         dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N,
                    (int) (NH * 2 * HD), n, cs);
+        lora_add("attn_q", xm, v_.qfull_, N, NH * 2 * HD);
         if ((fused_pre || fused_q4) && (qb || fused_q4))
             bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
                                       IQ * ID, N, IQ * ID, n, cs);

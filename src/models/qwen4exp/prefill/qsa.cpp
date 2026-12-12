@@ -15,6 +15,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/models/qwen4exp/lora.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -27,7 +28,17 @@
 namespace basalt::prefill {
 using namespace detail;
 
+namespace q4lora = basalt::models::qwen4exp::lora;
+namespace q4kern = basalt::models::qwen4exp::kernels;
+
 bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+    // Runtime LoRA (`kernels/lora.cu`): the prompt path keeps its activations as FP16 rows and its results as
+    // BF16 or f32, so the adapter is added right after each projection, before the norm/rope/append reads it.
+    const auto lora_proj = [&](const char* proj, const void* x, q4kern::LoraIn in, void* y, q4kern::LoraOut out,
+                               int64_t k, int64_t n) {
+        const q4lora::Mat lo = q4lora::attention(v.layer(), proj);
+        if (lo.ok()) q4kern::lora_add(x, in, lo.a, lo.b, y, out, T, k, n, lo.r, lo.scale, q4lora::scratch(), m.cs);
+    };
     // ======================= QSA =======================
     const core::QsaState& st = ss.qsa_states[qsa_index];
     const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
@@ -54,6 +65,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                                  {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
                      : indexer_bf16()))
             return false;
+        lora_proj("attn_q", m.mixed_h, q4kern::LoraIn::F16, m.Qfb, q4kern::LoraOut::Bf16, N, NH * 2 * HD);
+        lora_proj("attn_k", m.mixed_h, q4kern::LoraIn::F16, m.Kb, q4kern::LoraOut::Bf16, N, 2 * HD);
+        lora_proj("attn_v", m.mixed_h, q4kern::LoraIn::F16, m.Vb, q4kern::LoraOut::Bf16, N, 2 * HD);
         norm_rope(m.Kb, 512, 256, m.Kb, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     } else {
@@ -69,6 +83,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                             : indexer_bf16())) {
             return false;
         }
+        lora_proj("attn_q", m.mixed_h, q4kern::LoraIn::F16, m.Qf, q4kern::LoraOut::F32, N, NH * 2 * HD);
+        lora_proj("attn_k", m.mixed_h, q4kern::LoraIn::F16, m.Kc, q4kern::LoraOut::F32, N, 2 * HD);
+        lora_proj("attn_v", m.mixed_h, q4kern::LoraIn::F16, m.Vc, q4kern::LoraOut::F32, N, 2 * HD);
         norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     }
@@ -297,6 +314,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (!dense_proj(m.gemm, g.native_dense, v, rows_i8 ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err,
                     i8::Epilogue::StoreBF16))
         return false;
+    lora_proj("attn_output", m.attn_h, q4kern::LoraIn::Bf16, m.bo, q4kern::LoraOut::Bf16, ZV, N);
     ++qsa_index;
     return true;
 }

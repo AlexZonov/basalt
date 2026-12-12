@@ -3,6 +3,7 @@
 # The model's CUDA kernels: GDN, gated residual, QSA, heads, router, shared expert, verify, KV, control vectors.
 add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/ngram.cpp
+  src/models/qwen4exp/kernels/lora.cu
   src/models/qwen4exp/kernels/dec_moe.cu
   src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu
   src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
@@ -86,7 +87,7 @@ target_link_libraries(model_qwen4exp_kernels PUBLIC kernels kernels_cpu model_qw
                       model_qwen4exp_prompt_attn model_qwen4exp_peer_tiles)
 
 # The composed layer: layer and session, the verify windows, the MTP drafter, the conversation state.
-add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp src/models/qwen4exp/decode/layer_ops.cpp src/models/qwen4exp/decode/layer_run.cpp src/models/qwen4exp/decode/expert_dispatch.cpp
+add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/lora.cpp src/models/qwen4exp/decode/layer.cpp src/models/qwen4exp/decode/layer_ops.cpp src/models/qwen4exp/decode/layer_run.cpp src/models/qwen4exp/decode/expert_dispatch.cpp
   src/models/qwen4exp/decode/session.cpp
   src/models/qwen4exp/decode/session_graphs.cpp
   src/models/qwen4exp/decode/session_loop.cpp
