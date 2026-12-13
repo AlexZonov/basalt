@@ -7,6 +7,8 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/lora.hpp"
+#include "basalt/models/qwen4exp/kernels/lora.hpp"
 
 namespace basalt::core {
 using namespace verify_detail;
@@ -23,8 +25,17 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
                     *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
                     *wsa = need(v, "ssm_a", err);
     if (!wqkv || !wg || !wout || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
+    auto apply_extra = [&](const char* proj, const void* x, void* y, int64_t K, int64_t N_) {
+        const auto m = basalt::models::qwen4exp::lora::extra(l, proj);
+        if (!m.ok()) return;
+        basalt::models::qwen4exp::kernels::lora_add(
+            x, basalt::models::qwen4exp::kernels::LoraIn::F32, m.a, m.b, y,
+            basalt::models::qwen4exp::kernels::LoraOut::F32, n, K, N_, m.r, m.scale,
+            basalt::models::qwen4exp::lora::scratch(proj), cs);
+    };
     auto out_proj = [&] {
         dense_proj(4, wout->native_type, wout->native_data, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
+        apply_extra("ssm_out", v_.y_, v_.bo_, ZV, N);
     };
     if (!native_of(wqkv, v.name("attn_qkv.weight"), err) || !native_of(wg, v.name("attn_gate.weight"), err) ||
         !native_of(wout, v.name("ssm_out.weight"), err))
@@ -73,6 +84,8 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
             dense_proj(1, wqkv->native_type, wqkv->native_data, v_.xq_, qkv, (int) N, (int) C, n, cs);
             dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
         }
+        apply_extra("attn_qkv", xm, qkv, N, C);
+        apply_extra("attn_gate", xm, v_.z_, N, ZV);
         dec_gdn_rec_seg_split(ra, v_.segf_, (size_t) gi * gdn_floats, std::min(n, v_.segf_cap_), std::min(n, kVerifySegMaxT), n, cs, nullptr, 0, 0,
                               v_.gab_);
         out_proj();
@@ -113,6 +126,8 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
             kernels::dense_tc_pair(wqkv->native_type, wqkv->native_data, qkv, (int) C,
                                    wg->native_type, wg->native_data, v_.z_, (int) ZV, v_.xq_, (int) N, n, cs);
         }
+        apply_extra("attn_qkv", xm, qkv, N, C);
+        apply_extra("attn_gate", xm, v_.z_, N, ZV);
         for (int i = 2; i <= 5; ++i) stamp(l, i);
         DecRecArgs ra;
         ra.state = state; ra.qkv = qkv; ra.conv_w = (const float*) wc->data; ra.x = xm;
@@ -139,6 +154,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         }
         cudaEventRecord(v_.ev_join_, v_.sh_hi_);
         dense_proj(1, wqkv->native_type, wqkv->native_data, v_.xq_, qkv, (int) N, (int) C, n, cs);
+        apply_extra("attn_qkv", xm, qkv, N, C);
         stamp(l, 2);
         DecRecArgs ra;
         ra.state = state; ra.qkv = qkv; ra.conv_w = (const float*) wc->data; ra.x = xm;
@@ -147,6 +163,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS; ra.gate_act = gate_act;
         cudaStreamWaitEvent(cs, v_.ev_join_, 0);
+        apply_extra("attn_gate", xm, v_.z_, N, ZV);
         for (int i = 3; i <= 5; ++i) stamp(l, i);
         {
             PdlScope pr(pdl, true);   // after the join
@@ -158,6 +175,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     }
     if (gdnf_fork && gdnf == 3) gdnf_z_side();
     dense_proj(1, wqkv->native_type, wqkv->native_data, v_.xq_, qkv, (int) N, (int) C, n, cs);
+    apply_extra("attn_qkv", xm, qkv, N, C);
     stamp(l, 2);
     if (gdnf) {
         DecRecArgs ra;
@@ -173,12 +191,14 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
             dec_gdn_rec_split(ra, n, cs);
             for (int i = 3; i <= 5; ++i) stamp(l, i);
             cudaStreamWaitEvent(cs, v_.ev_join_, 0);
+            apply_extra("attn_gate", xm, v_.z_, N, ZV);
             PdlScope pn(pdl, true);   // the norm follows the join
             dec_gdn_rec_norm(ra, n, cs);
             stamp(l, 6);
             out_proj();
         } else {
             dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
+            apply_extra("attn_gate", xm, v_.z_, N, ZV);
             for (int i = 3; i <= 5; ++i) stamp(l, i);
             dec_gdn_rec(ra, n, cs);
             stamp(l, 6);
@@ -198,6 +218,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
                  n, cs);
     stamp(l, 4);
     dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
+    apply_extra("attn_gate", xm, v_.z_, N, ZV);
     stamp(l, 5);
     // the recurrence from the untouched state over tokens [0, T); outputs only for this group's
     if (v_.batch_rec_) {   // each segment's recurrence from its own slot's state

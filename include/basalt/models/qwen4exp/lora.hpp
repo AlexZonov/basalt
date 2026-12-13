@@ -40,6 +40,9 @@ bool head_on();   ///< a head adapter is loaded
 
 /// The adapter of one projection; `proj` is the pack's name: "attn_q", "attn_k", "attn_v", "attn_output".
 Mat attention(int64_t layer, const char* proj);
+/// A linear-attention or shared-expert projection: "attn_qkv", "attn_gate", "ssm_out", "ssm_alpha",
+/// "ssm_beta", "shexp_gate", "shexp_up", "shexp_down".
+Mat extra(int64_t layer, const char* proj);
 /// The output head's adapter: K = the model's width, N = the vocabulary.
 Mat head();
 

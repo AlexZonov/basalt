@@ -36,12 +36,15 @@ struct File {
 };
 
 std::map<std::string, Mat> g_attn;
+std::map<std::string, Mat> g_extra;
 Mat g_head;
 std::map<std::string, float*> g_scratch;
 constexpr int64_t kScratchRows = 1 << 16;   // a prefill chunk can be 64K rows; the verify window is 2..64
 constexpr int64_t kMaxRank = 64;
 const char* const kScratchKeys[] = {"attn_q", "attn_k", "attn_v", "attn_output",
-                                    "attn_q.pf", "attn_k.pf", "attn_v.pf", "attn_output.pf"};
+                                    "attn_q.pf", "attn_k.pf", "attn_v.pf", "attn_output.pf",
+                                    "attn_qkv", "attn_gate", "ssm_out", "ssm_alpha", "ssm_beta",
+                                    "shexp_gate", "shexp_up", "shexp_down"};
 
 std::string& dir_of(std::string& s) {
     const size_t p = s.find_last_of("\\/");
@@ -185,6 +188,30 @@ bool split_attention_key(const std::string& key, int64_t& layer, std::string& pr
     return false;
 }
 
+// "base_model.model.model.language_model.layers.0.linear_attn.in_proj_qkv.lora_A.weight" -> (0, "attn_qkv")
+// "base_model.model.model.layers.0.mlp.shared_expert.gate_proj.lora_A.weight"          -> (0, "shexp_gate")
+bool split_extra_key(const std::string& key, int64_t& layer, std::string& proj) {
+    const size_t l = key.find(".layers.");
+    if (l == std::string::npos) return false;
+    size_t p = l + 8;
+    int64_t num = 0;
+    const size_t digits = p;
+    while (p < key.size() && key[p] >= '0' && key[p] <= '9') { num = num * 10 + (key[p] - '0'); ++p; }
+    if (p == digits) return false;
+    auto has = [&](const char* s) { return key.find(s) != std::string::npos; };
+    if (has(".linear_attn.in_proj_qkv.")) proj = "attn_qkv";
+    else if (has(".linear_attn.in_proj_z.")) proj = "attn_gate";
+    else if (has(".linear_attn.in_proj_a.")) proj = "ssm_alpha";
+    else if (has(".linear_attn.in_proj_b.")) proj = "ssm_beta";
+    else if (has(".linear_attn.out_proj.")) proj = "ssm_out";
+    else if (has(".mlp.shared_expert.gate_proj.")) proj = "shexp_gate";
+    else if (has(".mlp.shared_expert.up_proj.")) proj = "shexp_up";
+    else if (has(".mlp.shared_expert.down_proj.")) proj = "shexp_down";
+    else return false;
+    layer = num;
+    return true;
+}
+
 bool load_attention(const std::string& path, const core::ModelGeometry& g, std::string& err) {
     File f;
     if (!read_whole(path, f.bytes, err) || !parse_header(f, path, err)) return false;
@@ -193,20 +220,27 @@ bool load_attention(const std::string& path, const core::ModelGeometry& g, std::
     std::memcpy(&hlen, f.bytes.data(), 8);
     const size_t header_end = 8 + (size_t) hlen;
     struct Pair { bool has_a = false, has_b = false; std::vector<float> a, b; int64_t r = 0; };
-    std::map<std::pair<int64_t, std::string>, Pair> pairs;
+    std::map<std::pair<int64_t, std::string>, Pair> pairs, extras;
     for (const auto& kv : f.tensors) {
         int64_t layer = 0;
         std::string proj;
         char ab = 0;
-        if (!split_attention_key(kv.first, layer, proj, ab)) continue;
-        Pair& p = pairs[{layer, proj}];
+        const bool attn = split_attention_key(kv.first, layer, proj, ab);
+        if (!attn) {
+            if (!split_extra_key(kv.first, layer, proj)) continue;
+            if (kv.first.find(".lora_A.") != std::string::npos) ab = 'A';
+            else if (kv.first.find(".lora_B.") != std::string::npos) ab = 'B';
+            else continue;
+        }
+        if (ab != 'A' && ab != 'B') continue;
+        Pair& p = attn ? pairs[{layer, proj}] : extras[{layer, proj}];
         std::vector<float> v = to_f32(f, kv.second, header_end, err, kv.first);
         if (v.empty()) return false;
         if (ab == 'A') { p.a = std::move(v); p.has_a = true; p.r = kv.second.ne0; }
         else { p.b = std::move(v); p.has_b = true; p.r = kv.second.ne1; }
     }
-    if (pairs.empty()) {
-        err = path + ": no self_attn q/k/v/o LoRA tensors";
+    if (pairs.empty() && extras.empty()) {
+        err = path + ": no self_attn q/k/v/o or linear-attn/shared-expert LoRA tensors";
         return false;
     }
     for (auto& kv : pairs) {
@@ -230,6 +264,32 @@ bool load_attention(const std::string& path, const core::ModelGeometry& g, std::
         m.b = upload(p.b, err);
         if (!m.b) return false;
         g_attn[std::to_string(layer) + ":" + proj] = m;
+    }
+    for (auto& kv : extras) {
+        const int64_t layer = kv.first.first;
+        const std::string& proj = kv.first.second;
+        Pair& p = kv.second;
+        if (!p.has_a || !p.has_b) { err = path + ": layer " + std::to_string(layer) + " " + proj + ": only one of A/B"; return false; }
+        Mat m;
+        m.r = p.r;
+        m.scale = scale;
+        if (proj == "attn_qkv") { m.k = g.n_embd; m.n = g.ssm_conv_channels; }
+        else if (proj == "attn_gate") { m.k = g.n_embd; m.n = g.ssm_value_dim; }
+        else if (proj == "ssm_alpha" || proj == "ssm_beta") { m.k = g.n_embd; m.n = g.ssm_v_heads; }
+        else if (proj == "ssm_out") { m.k = g.ssm_value_dim; m.n = g.n_embd; }
+        else if (proj == "shexp_gate" || proj == "shexp_up") { m.k = g.n_embd; m.n = g.n_ff; }
+        else if (proj == "shexp_down") { m.k = g.n_ff; m.n = g.n_embd; }
+        else continue;
+        if (m.r <= 0 || m.r > kMaxRank || (int64_t) p.a.size() != m.r * m.k || (int64_t) p.b.size() != m.n * m.r) {
+            err = path + ": layer " + std::to_string(layer) + " " + proj + ": the adapter does not match this model (" +
+                  std::to_string(p.r) + " x " + std::to_string(m.k) + "/" + std::to_string(m.n) + ")";
+            return false;
+        }
+        m.a = upload(p.a, err);
+        if (!m.a) return false;
+        m.b = upload(p.b, err);
+        if (!m.b) return false;
+        g_extra[std::to_string(layer) + ":" + proj] = m;
     }
     return true;
 }
@@ -415,19 +475,26 @@ bool load(const std::string& attention, const std::string& head, const core::Mod
             err = std::string("lora: cudaMalloc for the scratch failed: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
-    }    const float first = g_attn.empty() ? 0.0f : g_attn.begin()->second.scale;
-    basalt::log::info("basalt generate", "lora: %zu attention projections%s%s, scale %g", g_attn.size(),
-                      g_head.b ? ", the head" : "", attention.empty() ? "" : (", " + attention).c_str(), first);
+    }    const float first = g_attn.empty() ? (g_extra.empty() ? 0.0f : g_extra.begin()->second.scale) : g_attn.begin()->second.scale;
+    basalt::log::info("basalt generate", "lora: %zu attention projections, %zu linear/shared projections%s%s, scale %g",
+                      g_attn.size(), g_extra.size(), g_head.b ? ", the head" : "",
+                      attention.empty() ? "" : (", " + attention).c_str(), first);
     return true;
 }
 
-bool on() { return !g_attn.empty(); }
+bool on() { return !g_attn.empty() || !g_extra.empty(); }
 bool head_on() { return g_head.b != nullptr; }
 
 Mat attention(int64_t layer, const char* proj) {
     if (g_attn.empty()) return {};
     const auto it = g_attn.find(std::to_string(layer) + ":" + proj);
     return it == g_attn.end() ? Mat{} : it->second;
+}
+
+Mat extra(int64_t layer, const char* proj) {
+    if (g_extra.empty()) return {};
+    const auto it = g_extra.find(std::to_string(layer) + ":" + proj);
+    return it == g_extra.end() ? Mat{} : it->second;
 }
 
 Mat head() { return g_head; }
