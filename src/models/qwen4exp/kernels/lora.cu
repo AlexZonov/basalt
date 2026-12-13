@@ -28,6 +28,11 @@ __device__ __forceinline__ float load_typed(const void* p, int type, int64_t i) 
     }
 }
 
+__device__ __forceinline__ float load_out(const void* p, int type, int64_t i) {
+    if (type == (int) LoraOut::Bf16) return __bfloat162float(((const __nv_bfloat16*) p)[i]);
+    return ((const float*) p)[i];
+}
+
 __device__ __forceinline__ void store_typed(void* p, int type, int64_t i, float v) {
     if (type == (int) LoraOut::Bf16)
         ((__nv_bfloat16*) p)[i] = __float2bfloat16_rn(v);
@@ -71,7 +76,7 @@ __global__ void lora_up(const float* __restrict__ t, const float* __restrict__ b
     float s = 0.0f;
     for (int i = 0; i < r; ++i) s = fmaf(bn[i], tn[i], s);
     const int64_t at = (int64_t) row * N + n;
-    store_typed(y, out_type, at, load_typed(y, out_type, at) + scale * s);
+    store_typed(y, out_type, at, load_out(y, out_type, at) + scale * s);
 }
 
 }  // namespace

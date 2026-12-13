@@ -44,7 +44,8 @@ Mat attention(int64_t layer, const char* proj);
 Mat head();
 
 /// A device scratch of `rows * rank` floats per call, owned here (no allocation inside a captured graph).
-float* scratch();
+/// One buffer per projection: the wide QSA path runs K and V on streams of their own.
+float* scratch(const char* proj);
 int64_t scratch_rows();
 
 }  // namespace basalt::models::qwen4exp::lora

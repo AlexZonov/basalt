@@ -7,21 +7,24 @@
 #include "basalt/models/qwen4exp/lora.hpp"
 
 #include "basalt/core/model_file.hpp"
+#include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/log.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <vector>
 
 namespace basalt::models::qwen4exp::lora {
 namespace {
 
-struct TensorInfo {
+struct StTensor {
     std::string dtype;
     int64_t b0 = 0, b1 = 0;
     int64_t ne0 = 0, ne1 = 0;   // shape, as the file writes it (ne1 rows of ne0)
@@ -29,14 +32,16 @@ struct TensorInfo {
 
 struct File {
     std::vector<char> bytes;
-    std::map<std::string, TensorInfo> tensors;
+    std::map<std::string, StTensor> tensors;
 };
 
 std::map<std::string, Mat> g_attn;
 Mat g_head;
-float* g_scratch = nullptr;
+std::map<std::string, float*> g_scratch;
 constexpr int64_t kScratchRows = 1 << 16;   // a prefill chunk can be 64K rows; the verify window is 2..64
 constexpr int64_t kMaxRank = 64;
+const char* const kScratchKeys[] = {"attn_q", "attn_k", "attn_v", "attn_output",
+                                    "attn_q.pf", "attn_k.pf", "attn_v.pf", "attn_output.pf"};
 
 std::string& dir_of(std::string& s) {
     const size_t p = s.find_last_of("\\/");
@@ -72,7 +77,7 @@ bool parse_header(File& f, const std::string& path, std::string& err) {
         if (!dtype || !dtype->is_string() || !shape || !shape->is_array() || !offs || !offs->is_array() ||
             offs->items.size() != 2)
             continue;
-        TensorInfo t;
+        StTensor t;
         t.dtype = dtype->s;
         t.ne0 = shape->items.size() > 0 ? shape->items[0].i64() : 0;
         t.ne1 = shape->items.size() > 1 ? shape->items[1].i64() : 1;
@@ -104,7 +109,7 @@ float bf16_to_float(uint16_t h) {
     return v;
 }
 
-std::vector<float> to_f32(const File& f, const TensorInfo& t, size_t header_end, std::string& err,
+std::vector<float> to_f32(const File& f, const StTensor& t, size_t header_end, std::string& err,
                           const std::string& name) {
     const int64_t n = t.ne0 * t.ne1;
     std::vector<float> out((size_t) n);
@@ -172,7 +177,7 @@ bool split_attention_key(const std::string& key, int64_t& layer, std::string& pr
     ab = a != std::string::npos ? 'A' : 'B';
     const std::string mid = key.substr(l, at - l);
     for (const auto& pr : kProj)
-        if (mid.find(std::string(".") + pr.name + ".") != std::string::npos) {
+        if (mid.find(std::string(".") + pr.name) != std::string::npos) {
             layer = num;
             proj = pr.pack;
             return true;
@@ -229,15 +234,14 @@ bool load_attention(const std::string& path, const core::ModelGeometry& g, std::
     return true;
 }
 
-bool load_head(const std::string& path, const core::ModelGeometry& g, int64_t n_vocab, std::string& err) {
-    File f;
+bool load_head(const std::string& path, const core::ModelGeometry& g, int64_t n_vocab, std::string& err) {    File f;
     if (!read_whole(path, f.bytes, err) || !parse_header(f, path, err)) return false;
     const float scale = adapter_scale(path, err);
     uint64_t hlen = 0;
     std::memcpy(&hlen, f.bytes.data(), 8);
     const size_t header_end = 8 + (size_t) hlen;
-    const TensorInfo* a = nullptr;
-    const TensorInfo* b = nullptr;
+    const StTensor* a = nullptr;
+    const StTensor* b = nullptr;
     std::string an, bn;
     for (const auto& kv : f.tensors) {
         if (kv.first.find("lora_A.") != std::string::npos) { a = &kv.second; an = kv.first; }
@@ -265,6 +269,125 @@ bool load_head(const std::string& path, const core::ModelGeometry& g, int64_t n_
     return true;
 }
 
+// ---- GGUF adapters (llama.cpp's format: `adapter.lora.alpha` and `<tensor>.weight.lora_a/.lora_b`) ----
+
+bool file_is_gguf(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    char m[4] = {};
+    return f.read(m, 4) && std::memcmp(m, "GGUF", 4) == 0;
+}
+
+bool gguf_to_f32(const GgufFile& f, const basalt::TensorInfo& t, std::vector<float>& out, std::string& err) {
+    const uint64_t n = t.elements();
+    out.resize((size_t) n);
+    const uint8_t* src = f.tensor_data(t);
+    if (t.type == 0) {   // F32
+        std::memcpy(out.data(), src, (size_t) n * 4);
+    } else if (t.type == 1) {   // F16
+        const uint16_t* s = (const uint16_t*) src;
+        for (uint64_t i = 0; i < n; ++i) out[(size_t) i] = half_to_float(s[i]);
+    } else if (t.type == 30) {   // BF16
+        const uint16_t* s = (const uint16_t*) src;
+        for (uint64_t i = 0; i < n; ++i) out[(size_t) i] = bf16_to_float(s[i]);
+    } else {
+        err = "lora: " + t.name + ": GGUF type " + std::to_string(t.type) + " is not F32, F16 or BF16";
+        return false;
+    }
+    return true;
+}
+
+bool load_gguf(const std::string& path, const core::ModelGeometry& g, int64_t n_vocab, std::string& err) {
+    std::unique_ptr<GgufFile> f;
+    try {
+        f.reset(new GgufFile(path));
+    } catch (const std::exception& e) {
+        err = path + ": " + e.what();
+        return false;
+    }
+    float alpha = 1.0f;
+    const auto meta = f->metadata().find("adapter.lora.alpha");
+    if (meta != f->metadata().end()) alpha = (float) meta->second.num();
+
+    struct Pair {
+        std::vector<float> a, b;
+        int64_t in = 0, out = 0, r = 0;
+        bool has_a = false, has_b = false;
+    };
+    std::map<std::string, Pair> attn;
+    Pair head;
+    for (const basalt::TensorInfo& t : f->tensors()) {
+        const bool is_a = t.name.size() > 7 && t.name.compare(t.name.size() - 7, 7, ".lora_a") == 0;
+        const bool is_b = t.name.size() > 7 && t.name.compare(t.name.size() - 7, 7, ".lora_b") == 0;
+        if (!is_a && !is_b) continue;
+        const std::string base = t.name.substr(0, t.name.size() - 7);
+        std::vector<float> v;
+        if (!gguf_to_f32(*f, t, v, err)) return false;
+        Pair* p = nullptr;
+        if (base == "output.weight") {
+            p = &head;
+        } else {
+            if (base.rfind("blk.", 0) != 0) continue;
+            const int64_t layer = std::atoll(base.c_str() + 4);
+            std::string proj;
+            if (base.find(".attn_q.weight") != std::string::npos) proj = "attn_q";
+            else if (base.find(".attn_k.weight") != std::string::npos) proj = "attn_k";
+            else if (base.find(".attn_v.weight") != std::string::npos) proj = "attn_v";
+            else if (base.find(".attn_output.weight") != std::string::npos) proj = "attn_output";
+            else continue;
+            p = &attn[std::to_string(layer) + ":" + proj];
+        }
+        if (is_a) {
+            p->a = std::move(v);
+            p->has_a = true;
+            p->in = (int64_t) t.shape[0];
+            p->r = (int64_t) t.shape[1];
+        } else {
+            p->b = std::move(v);
+            p->has_b = true;
+            p->r = (int64_t) t.shape[0];
+            p->out = (int64_t) t.shape[1];
+        }
+    }
+    for (auto& kv : attn) {
+        Pair& p = kv.second;
+        if (!p.has_a || !p.has_b) continue;
+        Mat m;
+        m.r = p.r;
+        m.k = p.in;
+        m.n = p.out;
+        if (m.r <= 0 || m.r > kMaxRank || (int64_t) p.a.size() != m.r * m.k || (int64_t) p.b.size() != m.n * m.r) {
+            err = path + ": " + kv.first + ": the shapes do not match this model";
+            return false;
+        }
+        m.scale = alpha / (float) m.r;
+        m.a = upload(p.a, err);
+        if (!m.a) return false;
+        m.b = upload(p.b, err);
+        if (!m.b) return false;
+        g_attn[kv.first] = m;
+    }
+    if (head.has_a || head.has_b) {
+        if (!head.has_a || !head.has_b) { err = path + ": the head pair is incomplete"; return false; }
+        Mat m;
+        m.r = head.r;
+        m.k = head.in;
+        m.n = head.out;
+        if (m.r <= 0 || m.r > kMaxRank || m.k != g.n_embd || m.n != n_vocab ||
+            (int64_t) head.a.size() != m.r * m.k || (int64_t) head.b.size() != m.n * m.r) {
+            err = path + ": the head adapter does not match this model";
+            return false;
+        }
+        m.scale = alpha / (float) m.r;
+        m.a = upload(head.a, err);
+        if (!m.a) return false;
+        m.b = upload(head.b, err);
+        if (!m.b) return false;
+        g_head = m;
+    }
+    if (attn.empty() && !g_head.b) { err = path + ": no attention or head LoRA tensors"; return false; }
+    return true;
+}
+
 }  // namespace
 
 bool load(const std::string& attention, const std::string& head, const core::ModelGeometry& g,
@@ -272,17 +395,29 @@ bool load(const std::string& attention, const std::string& head, const core::Mod
     if (attention.empty() && head.empty()) return true;
     const core::WeightRef* wo = wt.find("output.weight");
     const int64_t n_vocab = wo ? wo->ne1 : 0;
-    if (!attention.empty() && !load_attention(attention, g, err)) return false;
-    if (!head.empty() && (n_vocab <= 0 || !load_head(head, g, n_vocab, err))) {
-        if (err.empty()) err = "lora: no output.weight to size the head by";
-        return false;
+    if (!attention.empty()) {
+        if (file_is_gguf(attention)) {
+            if (!load_gguf(attention, g, n_vocab, err)) return false;
+        } else if (!load_attention(attention, g, err)) {
+            return false;
+        }
     }
-    if (cudaMalloc(&g_scratch, (size_t) kScratchRows * kMaxRank * sizeof(float)) != cudaSuccess) {
-        err = std::string("lora: cudaMalloc for the scratch failed: ") + cudaGetErrorString(cudaGetLastError());
-        return false;
+    if (!head.empty()) {
+        if (n_vocab <= 0) { err = "lora: no output.weight to size the head by"; return false; }
+        if (file_is_gguf(head)) {
+            if (!load_gguf(head, g, n_vocab, err)) return false;
+        } else if (!load_head(head, g, n_vocab, err)) {
+            return false;
+        }
     }
-    basalt::log::info("basalt generate", "lora: %zu attention projections%s%s", g_attn.size(),
-                      g_head.b ? ", the head" : "", attention.empty() ? "" : (", " + attention).c_str());
+    for (const char* key : kScratchKeys) {
+        if (cudaMalloc(&g_scratch[key], (size_t) kScratchRows * kMaxRank * sizeof(float)) != cudaSuccess) {
+            err = std::string("lora: cudaMalloc for the scratch failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }    const float first = g_attn.empty() ? 0.0f : g_attn.begin()->second.scale;
+    basalt::log::info("basalt generate", "lora: %zu attention projections%s%s, scale %g", g_attn.size(),
+                      g_head.b ? ", the head" : "", attention.empty() ? "" : (", " + attention).c_str(), first);
     return true;
 }
 
@@ -296,7 +431,10 @@ Mat attention(int64_t layer, const char* proj) {
 }
 
 Mat head() { return g_head; }
-float* scratch() { return g_scratch; }
+float* scratch(const char* proj) {
+    const auto it = g_scratch.find(proj);
+    return it == g_scratch.end() ? g_scratch["attn_output"] : it->second;
+}
 int64_t scratch_rows() { return kScratchRows; }
 
 }  // namespace basalt::models::qwen4exp::lora

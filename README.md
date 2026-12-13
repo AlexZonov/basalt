@@ -141,6 +141,7 @@ How a request names a video, and the limits: [video](docs/running.md#video).
 - **Build and develop:** [building](docs/building.md), [adding a model](docs/architecture/adding-a-model.md), [community runs](docs/community.md),
   [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
 - **Coding agents:** In a Basalt checkout, ask your agent to read [AGENTS.md](AGENTS.md) and follow [CONTRIBUTING.md](CONTRIBUTING.md) before changing or benchmarking Basalt.
+- **Adapters:** [runtime LoRA](docs/lora.md) — `--lora` (attention, harness adapters) and `--lora-head` (the output head, language adapters), added to the projection's f32 result because the pack is quantized.
 
 ## Credits
 

@@ -1,4 +1,4 @@
-#include "common.hpp"
+﻿#include "common.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -170,7 +170,7 @@ bool Verifier::WindowRecorder::head() {
             const q4lora::Mat lo = q4lora::head();
             if (lo.ok())
                 q4kern::lora_add(v_.head_mixed_, q4kern::LoraIn::F32, lo.a, lo.b, v_.head_logits_,
-                                 q4kern::LoraOut::F32, T, N, v_.n_vocab_, lo.r, lo.scale, q4lora::scratch(), cs);
+                                 q4kern::LoraOut::F32, T, N, v_.n_vocab_, lo.r, lo.scale, q4lora::scratch("attn_output"), cs);
         }
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a

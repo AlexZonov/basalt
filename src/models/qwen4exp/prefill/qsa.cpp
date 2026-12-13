@@ -1,4 +1,4 @@
-#include "run.hpp"
+﻿#include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
@@ -37,7 +37,16 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     const auto lora_proj = [&](const char* proj, const void* x, q4kern::LoraIn in, void* y, q4kern::LoraOut out,
                                int64_t k, int64_t n) {
         const q4lora::Mat lo = q4lora::attention(v.layer(), proj);
-        if (lo.ok()) q4kern::lora_add(x, in, lo.a, lo.b, y, out, T, k, n, lo.r, lo.scale, q4lora::scratch(), m.cs);
+        if (lo.ok()) {
+            // The prompt path multiplies on the Gemm's own stream while everything after it runs on the chunk's:
+            // hand the result over with an event, then add the delta on the chunk's stream, before its readers.
+            static cudaEvent_t bridge = nullptr;
+            if (bridge == nullptr) cudaEventCreateWithFlags(&bridge, cudaEventDisableTiming);
+            cudaEventRecord(bridge, (cudaStream_t) m.gemm.stream());
+            cudaStreamWaitEvent(m.cs, bridge, 0);
+            const std::string key = std::string(proj) + ".pf";
+            q4kern::lora_add(x, in, lo.a, lo.b, y, out, T, k, n, lo.r, lo.scale, q4lora::scratch(key.c_str()), m.cs);
+        }
     };
     // ======================= QSA =======================
     const core::QsaState& st = ss.qsa_states[qsa_index];
@@ -65,9 +74,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                                  {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
                      : indexer_bf16()))
             return false;
-        lora_proj("attn_q", m.mixed_h, q4kern::LoraIn::F16, m.Qfb, q4kern::LoraOut::Bf16, N, NH * 2 * HD);
-        lora_proj("attn_k", m.mixed_h, q4kern::LoraIn::F16, m.Kb, q4kern::LoraOut::Bf16, N, 2 * HD);
-        lora_proj("attn_v", m.mixed_h, q4kern::LoraIn::F16, m.Vb, q4kern::LoraOut::Bf16, N, 2 * HD);
+        lora_proj("attn_q", m.mixed_h, q4kern::LoraIn::F16, m.Qfb, q4kern::LoraOut::Bf16, N, 2 * ZV);
+        lora_proj("attn_k", m.mixed_h, q4kern::LoraIn::F16, m.Kb, q4kern::LoraOut::Bf16, N, 512);
+        lora_proj("attn_v", m.mixed_h, q4kern::LoraIn::F16, m.Vb, q4kern::LoraOut::Bf16, N, 512);
         norm_rope(m.Kb, 512, 256, m.Kb, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     } else {
@@ -83,9 +92,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                             : indexer_bf16())) {
             return false;
         }
-        lora_proj("attn_q", m.mixed_h, q4kern::LoraIn::F16, m.Qf, q4kern::LoraOut::F32, N, NH * 2 * HD);
-        lora_proj("attn_k", m.mixed_h, q4kern::LoraIn::F16, m.Kc, q4kern::LoraOut::F32, N, 2 * HD);
-        lora_proj("attn_v", m.mixed_h, q4kern::LoraIn::F16, m.Vc, q4kern::LoraOut::F32, N, 2 * HD);
+        lora_proj("attn_q", m.mixed_h, q4kern::LoraIn::F16, m.Qf, q4kern::LoraOut::F32, N, 2 * ZV);
+        lora_proj("attn_k", m.mixed_h, q4kern::LoraIn::F16, m.Kc, q4kern::LoraOut::F32, N, 512);
+        lora_proj("attn_v", m.mixed_h, q4kern::LoraIn::F16, m.Vc, q4kern::LoraOut::F32, N, 512);
         norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     }
