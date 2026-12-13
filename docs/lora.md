@@ -14,8 +14,9 @@ This fork adds exactly that, in two independent hooks:
 | `--lora-head FILE` | the output head (`lm_head`) | language adapters: stray CJK, Latin inside Cyrillic words, code-switching |
 
 Both take a PEFT `adapter_model.safetensors` (F32, F16 or BF16) and read `adapter_config.json` beside it for
-`lora_alpha / r`. The pack is never modified: `dense_i8`, `experts`, `mtp`, `dflash2`, `vision` and the
-tokenizer stay byte for byte.
+`lora_alpha / r`. llama.cpp GGUF adapters load too (`adapter.lora.alpha`, `<tensor>.weight.lora_a/.lora_b`,
+F32/F16/BF16) — the rank-1 Russian fix and the f16 Qwen4 harness LoRAs need no conversion. The pack is never
+modified: `dense_i8`, `experts`, `mtp`, `dflash2`, `vision` and the tokenizer stay byte for byte.
 
 ## What the engine does
 
@@ -67,3 +68,15 @@ config keys through unchanged.
 - The adapter was trained on the stock checkpoint. On an abliterated pack the effect is measured, not assumed.
 - A rank-1 language adapter and a rank-32 harness adapter can run together: they touch different weights.
 - `script-filter` still applies on top; `ban-cjk` and an adapter are complementary, not alternatives.
+
+## Checks run on the Qwen4-35B-A3B abliterated NVFP4 pack (2026-12-13)
+
+- A zeroed adapter (`lora_A = 0`) reproduces the stock output **bit for bit**, in decode and in the prompt path —
+  the branch is inert unless a delta is really there.
+- The same adapter at `lora_alpha / r = 20` changes a long greedy answer: the term is applied, not just loaded.
+- Attention-only, head-only and both together on four Russian prompts: output tokens and wall time move within
+  sampling noise on that sample; `ban-cjk` already keeps CJK out, and the Latin-inside-Cyrillic rate was 3/12
+  on the stock engine against 1–2/12 with a language adapter — a bigger benchmark (langleak-bench) is needed
+  before claiming a fix.
+- The kernel matches a double-precision reference to 2e-7 and a T-row window equals T single-row calls bit for bit
+  (`tests` in `basalt-lora`, not shipped here).
