@@ -74,9 +74,11 @@ config keys through unchanged.
 - A zeroed adapter (`lora_A = 0`) reproduces the stock output **bit for bit**, in decode and in the prompt path —
   the branch is inert unless a delta is really there.
 - The same adapter at `lora_alpha / r = 20` changes a long greedy answer: the term is applied, not just loaded.
-- Attention-only, head-only and both together on four Russian prompts: output tokens and wall time move within
-  sampling noise on that sample; `ban-cjk` already keeps CJK out, and the Latin-inside-Cyrillic rate was 3/12
-  on the stock engine against 1–2/12 with a language adapter — a bigger benchmark (langleak-bench) is needed
-  before claiming a fix.
-- The kernel matches a double-precision reference to 2e-7 and a T-row window equals T single-row calls bit for bit
-  (`tests` in `basalt-lora`, not shipped here).
+- The kernel matches a double-precision reference to 2e-7 and a T-row window equals T single-row calls bit for bit.
+- `langleak-bench --tier quick` (121 requests): the language heads did not help — 43/90 foreign-word hits on the
+  stock engine against 40/90 with LPFchan's Multilingual-Fix and 48/90 with the rank-1 Russian fix. `ban-cjk`
+  remains the working CJK fix.
+- Real OpenCode, three tasks with tests, 3 × 3 runs per arm, tokens from the engine's `/metrics`:
+  attention-only at the default effort 16,232 output tokens against 14,267 stock; at reasoning effort `xhigh`
+  (the effort the adapter was trained at) **24,150 against 32,071 (−25 %)**, decode 146 s against 198 s, all
+  tests green. Use `#xhigh` with `--lora`, or the adapter does not pay for itself.
