@@ -75,9 +75,11 @@ config keys through unchanged.
   the branch is inert unless a delta is really there.
 - The same adapter at `lora_alpha / r = 20` changes a long greedy answer: the term is applied, not just loaded.
 - The kernel matches a double-precision reference to 2e-7 and a T-row window equals T single-row calls bit for bit.
-- `langleak-bench --tier quick` (121 requests): the language heads did not help — 43/90 foreign-word hits on the
-  stock engine against 40/90 with LPFchan's Multilingual-Fix and 48/90 with the rank-1 Russian fix. `ban-cjk`
-  remains the working CJK fix.
+- `langleak-bench --tier quick` at temperature 0.7 was noise; at **greedy** the Multilingual-Fix head (r=37) cuts the
+  foreign-script hits 31→24, foreign words 44→35 and the thread rule 45→35 out of 90 answers, reproducibly across
+  two restarts, controls kept. Russian-Fix (r=1, GGUF) was worse than stock at temperature 0.7 and is not used.
+  Basalt's greedy is not bit-deterministic across restarts (two stock runs differ in 111 of 121 answers), so only
+  the aggregate counts are comparable; a scale-100 build of the head proves the wiring changes the logits.
 - Real OpenCode, three tasks with tests, 3 × 3 runs per arm, tokens from the engine's `/metrics`:
   attention-only at the default effort 16,232 output tokens against 14,267 stock; at reasoning effort `xhigh`
   (the effort the adapter was trained at) **24,150 against 32,071 (−25 %)**, decode 146 s against 198 s, all
