@@ -51,4 +51,7 @@ Mat head();
 float* scratch(const char* proj);
 int64_t scratch_rows();
 
+/// A shared-expert activation scratch: 320 rows of `n_ff` floats, for the down projection's LoRA input.
+float* shared_act();
+
 }  // namespace basalt::models::qwen4exp::lora

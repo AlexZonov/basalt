@@ -21,7 +21,8 @@ enum class LoraOut : int { F32 = 0, Bf16 = 1 };
 /// scratch: T * r floats of device memory, owned by the caller (no allocation here: this runs inside a
 /// captured graph).
 void lora_add(const void* x, LoraIn in, const float* a, const float* b, void* y, LoraOut out,
-              int64_t T, int64_t K, int64_t N, int64_t r, float scale, float* scratch, void* stream);
+              int64_t T, int64_t K, int64_t N, int64_t r, float scale, float* scratch, void* stream,
+              int64_t out_stride = 0);
 
 /// The same for the output head, whose matrix is the vocabulary: logits[t][v] += scale * sum_i B[v][i] * t[t][i].
 /// K is the model's width, N the head's `n_vocab`.

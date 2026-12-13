@@ -34,6 +34,28 @@ struct NativeSharedWeights {
     void* q8_1 = nullptr;
 };
 
+/// Runtime LoRA for the shared expert. The caller owns every scratch; `act` must hold n_tok * n_ff floats
+/// (the chunk size is at most 320 rows).
+struct SharedLora {
+    const float* gate_a = nullptr;
+    const float* gate_b = nullptr;
+    float gate_scale = 1.0f;
+    int64_t gate_r = 0;
+    const float* up_a = nullptr;
+    const float* up_b = nullptr;
+    float up_scale = 1.0f;
+    int64_t up_r = 0;
+    const float* down_a = nullptr;
+    const float* down_b = nullptr;
+    float down_scale = 1.0f;
+    int64_t down_r = 0;
+    float* gate_scratch = nullptr;
+    float* up_scratch = nullptr;
+    float* down_scratch = nullptr;
+    float* act = nullptr;
+    bool any() const { return (gate_a && gate_b) || (up_a && up_b) || (down_a && down_b); }
+};
+
 /// Bytes of caller-owned scratch `shared_expert` needs.  **THE KERNEL ALLOCATES NOTHING**:
 /// `cudaMalloc` is ILLEGAL INSIDE A CAPTURE, and the token path must make no allocations.
 uint64_t shared_expert_scratch_bytes(int64_t n_ff);
@@ -66,7 +88,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
 /// gate is applied.  Not with native_shexp_q6k_ok's one-token path, whose kernel dots the gate itself.
 void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-                         int64_t n_ff, void* stream, void* g_ready = nullptr);
+                         int64_t n_ff, void* stream, void* g_ready = nullptr, const SharedLora* lora = nullptr);
 
 /// shared_expert_multi's projections alone, for a caller that has x's q8_1 rows (native_quantize_q8_1's) in
 /// `nw.q8_1` and applies the per-token gate itself: `out` = down(swiglu(gate, up)), bitwise shared_expert_multi's
@@ -74,7 +96,7 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
 /// stream2 must already follow everything `nw.q8_1`'s rows wait for.
 void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* gate, float* up, float* out,
                               int64_t n_embd, int64_t n_ff, void* stream, void* stream2 = nullptr,
-                              void* join = nullptr);
+                              void* join = nullptr, const SharedLora* lora = nullptr, const float* x = nullptr);
 
 /// The MoE block's final combination:
 ///

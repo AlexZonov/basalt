@@ -330,24 +330,25 @@ bool gdn_commit_lazy_none(CommitCtl* ctl) {
 
 
 static void gdn_ab_multi_tile(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
-                              float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
+                              float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream,
+                              bool add_existing) {
     const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
     if (n_embd == 32 * 8 * 10) {   // rows of 2560 take the unrolled kernel (the same bits)
         if (n_tok <= 4)
             launch_pdl(gdn_ab_multi_unrolled_kernel<4, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
-                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, add_existing ? 1 : 0);
         else if (n_tok <= 6)
             launch_pdl(gdn_ab_multi_unrolled_kernel<6, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
-                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, add_existing ? 1 : 0);
         else
             launch_pdl(gdn_ab_multi_unrolled_kernel<kVerifySegMaxT, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
-                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, add_existing ? 1 : 0);
     } else if (n_tok <= 4) {
         launch_pdl(gdn_ab_multi_kernel<4>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
-                   x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+                   x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, add_existing ? 1 : 0);
     } else {
         launch_pdl(gdn_ab_multi_kernel<kVerifySegMaxT>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
-                   x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+                   x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, add_existing ? 1 : 0);
     }
     check("gdn_ab_multi");
 }
@@ -355,14 +356,15 @@ static void gdn_ab_multi_tile(const float* x, const uint16_t* w_alpha, const uin
 // A window of more rows than a segment takes runs in tiles of kVerifySegMaxT rows (each row's dots are its own, so a
 // row's bits do not depend on the tile).
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
-                  float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
+                  float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream, bool add_existing) {
     if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT) {
         basalt::log::error("basalt", "gdn_ab_multi: invalid arguments");
         std::exit(1);
     }
     for (int t0 = 0; t0 < n_tok; t0 += kVerifySegMaxT)
         gdn_ab_multi_tile(x + (size_t) t0 * n_embd, w_alpha, w_beta, dt, ssm_a, gate + (size_t) t0 * h_v,
-                          beta + (size_t) t0 * h_v, n_embd, h_v, std::min(kVerifySegMaxT, n_tok - t0), stream);
+                          beta + (size_t) t0 * h_v, n_embd, h_v, std::min(kVerifySegMaxT, n_tok - t0), stream,
+                          add_existing);
 }
 
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,

@@ -82,7 +82,8 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restric
                                                           const uint16_t* __restrict__ wb,
                                                           const float* __restrict__ dt,
                                                           const float* __restrict__ ssm_a, float* __restrict__ gate,
-                                                          float* __restrict__ beta, int n, int h_v, int T) {
+                                                          float* __restrict__ beta, int n, int h_v, int T,
+                                                          int add_existing) {
     pdl_wait();
     const int row = blockIdx.x * 2 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= 2 * h_v) return;
@@ -114,6 +115,7 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restric
         float a = acc[t];
         for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
         if (lane != 0) continue;
+        if (add_existing) a += is_beta ? beta[(size_t) t * h_v + r] : gate[(size_t) t * h_v + r];
         if (is_beta) {
             beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
         } else {
@@ -131,7 +133,8 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_unrolled_kernel(const float* 
                                                                    const uint16_t* __restrict__ wb,
                                                                    const float* __restrict__ dt,
                                                                    const float* __restrict__ ssm_a, float* __restrict__ gate,
-                                                                   float* __restrict__ beta, int n, int h_v, int T) {
+                                                                   float* __restrict__ beta, int n, int h_v, int T,
+                                                                   int add_existing) {
     const int row = blockIdx.x * 2 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     const bool valid = row < 2 * h_v;
     const bool is_beta = row >= h_v;
@@ -169,6 +172,7 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_unrolled_kernel(const float* 
         float a = acc[t];
         for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
         if (lane != 0) continue;
+        if (add_existing) a += is_beta ? beta[(size_t) t * h_v + r] : gate[(size_t) t * h_v + r];
         if (is_beta) {
             beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
         } else {

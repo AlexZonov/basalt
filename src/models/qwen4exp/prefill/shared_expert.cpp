@@ -3,6 +3,8 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/models/qwen4exp/lora.hpp"
+#include "basalt/models/qwen4exp/kernels/lora.hpp"
 
 namespace basalt::prefill {
 using namespace detail;
@@ -13,6 +15,21 @@ bool Prefill::Run::Chunk::shared_expert(const core::LayerView& v, const core::We
     if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
                     {{"ffn_gate_shexp.weight", wsg, m.sgate}, {"ffn_up_shexp.weight", wsu, m.sup}}, err, i8::Epilogue::StoreBF16))
         return false;
+    {
+        const int64_t l = v.layer();
+        const auto lg = basalt::models::qwen4exp::lora::extra(l, "shexp_gate");
+        const auto lu = basalt::models::qwen4exp::lora::extra(l, "shexp_up");
+        if (lg.ok())
+            basalt::models::qwen4exp::kernels::lora_add(
+                m.mixed_h, basalt::models::qwen4exp::kernels::LoraIn::F16, lg.a, lg.b, m.sgate,
+                basalt::models::qwen4exp::kernels::LoraOut::Bf16, T, N, g.n_ff, lg.r, lg.scale,
+                basalt::models::qwen4exp::lora::scratch("shexp_gate"), m.cs);
+        if (lu.ok())
+            basalt::models::qwen4exp::kernels::lora_add(
+                m.mixed_h, basalt::models::qwen4exp::kernels::LoraIn::F16, lu.a, lu.b, m.sup,
+                basalt::models::qwen4exp::kernels::LoraOut::Bf16, T, N, g.n_ff, lu.r, lu.scale,
+                basalt::models::qwen4exp::lora::scratch("shexp_up"), m.cs);
+    }
     if (!g.native_dense) {
         // the SwiGLU straight into the down product's int8 activations
         swiglu_pair_i8(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs);

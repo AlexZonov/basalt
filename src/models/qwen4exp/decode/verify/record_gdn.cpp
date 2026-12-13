@@ -37,6 +37,9 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         dense_proj(4, wout->native_type, wout->native_data, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
         apply_extra("ssm_out", v_.y_, v_.bo_, ZV, N);
     };
+    const auto ab_alpha = basalt::models::qwen4exp::lora::extra(l, "ssm_alpha");
+    const auto ab_beta = basalt::models::qwen4exp::lora::extra(l, "ssm_beta");
+    const bool ab_lora = ab_alpha.ok() || ab_beta.ok();
     if (!native_of(wqkv, v.name("attn_qkv.weight"), err) || !native_of(wg, v.name("attn_gate.weight"), err) ||
         !native_of(wout, v.name("ssm_out.weight"), err))
         return false;
@@ -63,7 +66,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         dense_proj(4, GL.to, GL.wo0, v_.xq_, v_.bo_, Z0, (int) N, n, cs);
         goto gdn_done;
     }
-    if (v_.batch_rec_ && batch_gdn_in_place(N)) {
+    if (v_.batch_rec_ && batch_gdn_in_place(N) && !ab_lora) {
         // the gates in one launch, qkv + z, the recurrence of each segment (a one-row segment writes its state back) and
         // the gated norm with the output's q8_1, then the out projection
         const bool pair_ok = kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
@@ -100,7 +103,8 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     // put in the window
     const bool pair_ok = kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
                          ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0;
-    const int gdnf = ((!v_.batch_rec_ || pair_ok) && dec_gdn_rec_supported((int) N) && (v_.batch_rec_ || n <= kVerifySegMaxT))
+    const int gdnf = (!ab_lora && (!v_.batch_rec_ || pair_ok) && dec_gdn_rec_supported((int) N) &&
+                      (v_.batch_rec_ || n <= kVerifySegMaxT))
                          ? dec_gdnf_mode() : 0;
     auto rec = [&](const DecRecArgs& ra) {
         if (v_.batch_rec_) dec_gdn_rec_seg(ra, v_.segb_, (size_t) gi * gdn_floats, n, std::min(n, kVerifySegMaxT), cs);
@@ -213,9 +217,23 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     } else
     gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, 0);
     stamp(l, 3);
+    if (ab_lora) {
+        cudaMemsetAsync(gate, 0, (size_t) n * HV * sizeof(float), cs);
+        cudaMemsetAsync(beta, 0, (size_t) n * HV * sizeof(float), cs);
+        if (ab_alpha.ok())
+            basalt::models::qwen4exp::kernels::lora_add(
+                xm, basalt::models::qwen4exp::kernels::LoraIn::F32, ab_alpha.a, ab_alpha.b, gate,
+                basalt::models::qwen4exp::kernels::LoraOut::F32, n, N, HV, ab_alpha.r, ab_alpha.scale,
+                basalt::models::qwen4exp::lora::scratch("ssm_alpha"), cs);
+        if (ab_beta.ok())
+            basalt::models::qwen4exp::kernels::lora_add(
+                xm, basalt::models::qwen4exp::kernels::LoraIn::F32, ab_beta.a, ab_beta.b, beta,
+                basalt::models::qwen4exp::kernels::LoraOut::F32, n, N, HV, ab_beta.r, ab_beta.scale,
+                basalt::models::qwen4exp::lora::scratch("ssm_beta"), cs);
+    }
     gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                  (const float*) wsa->data, gate, beta, (int) N, (int) HV,
-                 n, cs);
+                 n, cs, ab_lora);
     stamp(l, 4);
     dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
     apply_extra("attn_gate", xm, v_.z_, N, ZV);

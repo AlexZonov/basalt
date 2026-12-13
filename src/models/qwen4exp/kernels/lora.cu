@@ -67,7 +67,7 @@ __global__ void lora_down(const void* x, int in_type, const float* __restrict__ 
 
 // y[row][n] += scale * sum_i B[n][i] * t[row][i]. B is [N][rank] row-major, as PEFT stores lora_B.
 __global__ void lora_up(const float* __restrict__ t, const float* __restrict__ b, void* y, int out_type,
-                        int64_t N, int r, float scale) {
+                        int64_t N, int r, float scale, int64_t stride) {
     const int row = blockIdx.x;
     const int64_t n = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
     if (n >= N) return;
@@ -75,22 +75,23 @@ __global__ void lora_up(const float* __restrict__ t, const float* __restrict__ b
     const float* tn = t + (int64_t) row * r;
     float s = 0.0f;
     for (int i = 0; i < r; ++i) s = fmaf(bn[i], tn[i], s);
-    const int64_t at = (int64_t) row * N + n;
+    const int64_t at = (int64_t) row * stride + n;
     store_typed(y, out_type, at, load_out(y, out_type, at) + scale * s);
 }
 
 }  // namespace
 
 void lora_add(const void* x, LoraIn in, const float* a, const float* b, void* y, LoraOut out, int64_t T,
-              int64_t K, int64_t N, int64_t r, float scale, float* scratch, void* stream) {
+              int64_t K, int64_t N, int64_t r, float scale, float* scratch, void* stream, int64_t out_stride) {
     if (T <= 0 || K <= 0 || N <= 0 || r <= 0 || r > kMaxRank || scratch == nullptr) return;
     cudaStream_t s = (cudaStream_t) stream;
     lora_down<<<(int) T, kThreads, 0, s>>>(x, (int) in, a, scratch, K, (int) r);
     // grid.x is the token row (up to 2^31) and grid.y the vocabulary chunk: a 64K-row prompt is one launch
     const dim3 grid((unsigned) T, (unsigned) ((N + kThreads - 1) / kThreads));
+    const int64_t stride = out_stride > 0 ? out_stride : N;
     switch (out) {
-    case LoraOut::Bf16: lora_up<<<grid, kThreads, 0, s>>>(scratch, b, y, (int) LoraOut::Bf16, N, (int) r, scale); break;
-    default: lora_up<<<grid, kThreads, 0, s>>>(scratch, b, y, (int) LoraOut::F32, N, (int) r, scale); break;
+    case LoraOut::Bf16: lora_up<<<grid, kThreads, 0, s>>>(scratch, b, y, (int) LoraOut::Bf16, N, (int) r, scale, stride); break;
+    default: lora_up<<<grid, kThreads, 0, s>>>(scratch, b, y, (int) LoraOut::F32, N, (int) r, scale, stride); break;
     }
 }
 

@@ -27,6 +27,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
+#include "basalt/models/qwen4exp/lora.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include <algorithm>
@@ -480,16 +481,28 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
         nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
         nsw.q8_1 = sh_fork ? v_.sh_xq_ : v_.xq_;
+        SharedLora sl;
+        const auto lg = basalt::models::qwen4exp::lora::extra(l, "shexp_gate");
+        const auto lu = basalt::models::qwen4exp::lora::extra(l, "shexp_up");
+        const auto ld = basalt::models::qwen4exp::lora::extra(l, "shexp_down");
+        if (lg.ok()) { sl.gate_a = lg.a; sl.gate_b = lg.b; sl.gate_scale = lg.scale; sl.gate_r = lg.r;
+                       sl.gate_scratch = basalt::models::qwen4exp::lora::scratch("shexp_gate"); }
+        if (lu.ok()) { sl.up_a = lu.a; sl.up_b = lu.b; sl.up_scale = lu.scale; sl.up_r = lu.r;
+                       sl.up_scratch = basalt::models::qwen4exp::lora::scratch("shexp_up"); }
+        if (ld.ok()) { sl.down_a = ld.a; sl.down_b = ld.b; sl.down_scale = ld.scale; sl.down_r = ld.r;
+                       sl.down_scratch = basalt::models::qwen4exp::lora::scratch("shexp_down"); }
+        sl.act = basalt::models::qwen4exp::lora::shared_act();
+        const SharedLora* slp = sl.any() ? &sl : nullptr;
         {
         try {
             PdlScope psh(false);   // the side chain's kernels follow each other
             if (sh_read)
                 shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.n_ff, sh_stream, v_.sh_hi2_,
-                                         v_.ev_sh2_);
+                                         v_.ev_sh2_, slp, xm);
             else
                 shared_expert_multi(n, xm, nsw, sh_pair ? nullptr : (const uint16_t*) wgi->data, v_.sh_gate_,
                                     v_.sh_up_, v_.sh_g_, v_.shared_, N, g.n_ff, sh_stream,
-                                    sh_pair && sh_fork ? (void*) v_.ev_rg_ : nullptr);
+                                    sh_pair && sh_fork ? (void*) v_.ev_rg_ : nullptr, slp);
         } catch (const std::exception& e) {
             err = std::string("verify shared expert: ") + e.what();
             return false;

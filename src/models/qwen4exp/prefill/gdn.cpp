@@ -3,6 +3,8 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/models/qwen4exp/lora.hpp"
+#include "basalt/models/qwen4exp/kernels/lora.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 
 namespace basalt::prefill {
@@ -22,6 +24,21 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_qkv.weight", wqkv, m.qkv}, {"attn_gate.weight", wg, m.z}},
                     err, i8::Epilogue::StoreBF16))
         return false;
+    {
+        const int64_t l = v.layer();
+        const auto lq = basalt::models::qwen4exp::lora::extra(l, "attn_qkv");
+        const auto lz = basalt::models::qwen4exp::lora::extra(l, "attn_gate");
+        if (lq.ok())
+            basalt::models::qwen4exp::kernels::lora_add(
+                m.mixed_h, basalt::models::qwen4exp::kernels::LoraIn::F16, lq.a, lq.b, m.qkv,
+                basalt::models::qwen4exp::kernels::LoraOut::Bf16, T, N, g.ssm_conv_channels, lq.r, lq.scale,
+                basalt::models::qwen4exp::lora::scratch("attn_qkv"), m.cs);
+        if (lz.ok())
+            basalt::models::qwen4exp::kernels::lora_add(
+                m.mixed_h, basalt::models::qwen4exp::kernels::LoraIn::F16, lz.a, lz.b, m.z,
+                basalt::models::qwen4exp::kernels::LoraOut::Bf16, T, N, g.ssm_value_dim, lz.r, lz.scale,
+                basalt::models::qwen4exp::lora::scratch("attn_gate"), m.cs);
+    }
     if (wa->i8 == nullptr && wb->i8 == nullptr && wa->kind == core::WeightKind::Bf16InF32 &&
         wb->kind == core::WeightKind::Bf16InF32 && wa->data && wb->data) {
         // alpha and beta over the same rows: one launch reads them once
@@ -31,6 +48,22 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     } else {
         if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV)) return false;
         if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
+    }
+    {
+        const int64_t l = v.layer();
+        const int64_t hv = g.ssm_v_heads;
+        const auto la = basalt::models::qwen4exp::lora::extra(l, "ssm_alpha");
+        const auto lb = basalt::models::qwen4exp::lora::extra(l, "ssm_beta");
+        if (la.ok())
+            basalt::models::qwen4exp::kernels::lora_add(
+                m.mixed_h, basalt::models::qwen4exp::kernels::LoraIn::F16, la.a, la.b, m.ab,
+                basalt::models::qwen4exp::kernels::LoraOut::F32, T, N, hv, la.r, la.scale,
+                basalt::models::qwen4exp::lora::scratch("ssm_alpha"), m.cs, 2 * hv);
+        if (lb.ok())
+            basalt::models::qwen4exp::kernels::lora_add(
+                m.mixed_h, basalt::models::qwen4exp::kernels::LoraIn::F16, lb.a, lb.b, m.ab + hv,
+                basalt::models::qwen4exp::kernels::LoraOut::F32, T, N, hv, lb.r, lb.scale,
+                basalt::models::qwen4exp::lora::scratch("ssm_beta"), m.cs, 2 * hv);
     }
     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs, (int) HV);
     const basalt::kernels::GdnGate act = g.gdn_gate_silu ? basalt::kernels::GdnGate::Silu : basalt::kernels::GdnGate::Sigmoid;

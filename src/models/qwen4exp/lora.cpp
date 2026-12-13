@@ -39,7 +39,9 @@ std::map<std::string, Mat> g_attn;
 std::map<std::string, Mat> g_extra;
 Mat g_head;
 std::map<std::string, float*> g_scratch;
+float* g_shared_act = nullptr;
 constexpr int64_t kScratchRows = 1 << 16;   // a prefill chunk can be 64K rows; the verify window is 2..64
+constexpr int64_t kSharedRows = 320;        // shared_expert.cu's kSharedMultiRows
 constexpr int64_t kMaxRank = 64;
 const char* const kScratchKeys[] = {"attn_q", "attn_k", "attn_v", "attn_output",
                                     "attn_q.pf", "attn_k.pf", "attn_v.pf", "attn_output.pf",
@@ -475,6 +477,10 @@ bool load(const std::string& attention, const std::string& head, const core::Mod
             err = std::string("lora: cudaMalloc for the scratch failed: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
+    }
+    if (!g_extra.empty() && cudaMalloc(&g_shared_act, (size_t) kSharedRows * (size_t) g.n_ff * sizeof(float)) != cudaSuccess) {
+        err = std::string("lora: cudaMalloc for the shared-expert activation failed: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
     }    const float first = g_attn.empty() ? (g_extra.empty() ? 0.0f : g_extra.begin()->second.scale) : g_attn.begin()->second.scale;
     basalt::log::info("basalt generate", "lora: %zu attention projections, %zu linear/shared projections%s%s, scale %g",
                       g_attn.size(), g_extra.size(), g_head.b ? ", the head" : "",
@@ -503,5 +509,6 @@ float* scratch(const char* proj) {
     return it == g_scratch.end() ? g_scratch["attn_output"] : it->second;
 }
 int64_t scratch_rows() { return kScratchRows; }
+float* shared_act() { return g_shared_act; }
 
 }  // namespace basalt::models::qwen4exp::lora
